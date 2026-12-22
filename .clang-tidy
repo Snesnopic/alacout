@@ -1,0 +1,6 @@
+# signed shifts are part of the ALAC definition
+Checks: >-
+  -*,bugprone-*,clang-analyzer-*,performance-*,portability-*,
+  -bugprone-easily-swappable-parameters,-bugprone-signed-bitwise
+HeaderFilterRegex: '(src|include)/.*'
+WarningsAsErrors: '*'

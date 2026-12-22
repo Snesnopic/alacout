@@ -1,0 +1,10 @@
+add_executable(alacout_tests unit_tests.cpp)
+target_link_libraries(alacout_tests PRIVATE alacout_lib)
+target_include_directories(alacout_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
+if(MSVC)
+    target_compile_options(alacout_tests PRIVATE /W4 /permissive-)
+else()
+    target_compile_options(alacout_tests PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow)
+endif()
+
+add_test(NAME alacout_tests COMMAND alacout_tests)
