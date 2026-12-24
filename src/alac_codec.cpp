@@ -12,6 +12,7 @@ namespace {
 constexpr unsigned kQbShift = 9;
 constexpr uint32_t kQb = 1u << kQbShift;
 constexpr uint32_t kMeanClamp = 0xFFFFu;
+constexpr uint32_t kFoldedMin = 0xFFFFFFFFu; // int32 minimum, which Apple decodes as 0
 constexpr unsigned kMaxPrefix = 9;
 constexpr unsigned kZeroRunBits = 16;
 constexpr uint32_t kZeroRunMax = 65535;
@@ -41,6 +42,13 @@ struct RiceState {
         return {((1u << k) - 1u) & ((1u << kb) - 1u), k};
     }
     [[nodiscard]] bool run_follows() const { return (mean << 2u) < kQb; }
+
+    // ffmpeg limits k to kb and takes another k for a zero mean, Apple does neither
+    [[nodiscard]] bool run_agrees() const { return mean != 0u && run_code().k <= kb; }
+    // ffmpeg clamps the mean on coded + zmode, Apple on coded alone
+    static bool update_agrees(uint32_t coded, uint32_t zmode) {
+        return coded > kMeanClamp || coded + zmode <= kMeanClamp;
+    }
 
     void update(uint32_t coded, uint32_t zmode) {
         mean = pb * (coded + zmode) + mean - ((pb * mean) >> kQbShift);
@@ -74,29 +82,32 @@ uint32_t read_code(BitReader& br, RiceStep s, unsigned raw_bits) {
     return base;
 }
 
-bool read_residual(BitReader& br, const Cookie& c, int32_t* out, std::size_t n, unsigned pb_factor,
-                   unsigned chan_bits) {
+DecodeStatus read_residual(BitReader& br, const Cookie& c, int32_t* out, std::size_t n, unsigned pb_factor,
+                           unsigned chan_bits) {
     RiceState st = initial_state(c, pb_factor);
     uint32_t zmode = 0;
     std::size_t i = 0;
     while (i < n) {
-        if (br.overrun()) return false;
+        if (br.overrun()) return DecodeStatus::corrupt;
         const uint32_t v = read_code(br, st.value_code(), chan_bits);
         const uint32_t folded = v + zmode;
+        if (folded == kFoldedMin) return DecodeStatus::ambiguous;
         const uint32_t mag = (folded >> 1u) + (folded & 1u);
         out[i++] = static_cast<int32_t>((folded & 1u) ? 0u - mag : mag);
+        if (!RiceState::update_agrees(v, zmode)) return DecodeStatus::ambiguous;
         st.update(v, zmode);
         zmode = 0;
         if (st.run_follows() && i < n) {
+            if (!st.run_agrees()) return DecodeStatus::ambiguous;
             const uint32_t run = read_code(br, st.run_code(), kZeroRunBits);
-            if (run > n - i) return false;
+            if (run > n - i) return DecodeStatus::corrupt;
             std::fill_n(out + i, run, 0);
             i += run;
             zmode = run < kZeroRunMax ? 1u : 0u;
             st.mean = 0;
         }
     }
-    return !br.overrun();
+    return br.overrun() ? DecodeStatus::corrupt : DecodeStatus::ok;
 }
 
 inline uint32_t fold(int32_t d, uint32_t zmode) {
@@ -130,15 +141,17 @@ void write_code(BitWriter& bw, uint32_t v, RiceStep s, unsigned raw_bits) {
     bw.write(v, raw_bits);
 }
 
+// false as soon as decoders would disagree
 template <typename Value, typename Run>
-void walk_residual(const Cookie& c, const int32_t* res, std::size_t n, unsigned pb_factor,
+bool walk_residual(const Cookie& c, const int32_t* res, std::size_t n, unsigned pb_factor,
                    Value&& on_value, Run&& on_run) {
     RiceState st = initial_state(c, pb_factor);
     uint32_t zmode = 0;
     std::size_t i = 0;
     while (i < n) {
         const uint32_t v = fold(res[i++], zmode);
-        if (!on_value(v, st.value_code())) return;
+        if (v + zmode == kFoldedMin || !RiceState::update_agrees(v, zmode)) return false;
+        if (!on_value(v, st.value_code())) return true;
         st.update(v, zmode);
         zmode = 0;
         if (st.run_follows() && i < n) {
@@ -147,11 +160,13 @@ void walk_residual(const Cookie& c, const int32_t* res, std::size_t n, unsigned 
                 ++i;
                 ++run;
             }
+            if (!st.run_agrees()) return false;
             on_run(run, st.run_code());
             zmode = run < kZeroRunMax ? 1u : 0u;
             st.mean = 0;
         }
     }
+    return true;
 }
 
 constexpr bool fits32(int64_t v) {
@@ -203,7 +218,7 @@ bool predictor_pass(const int32_t* in, int32_t* out, std::size_t n, const Predic
             for (std::size_t k = 0; k < order; ++k) {
                 const int64_t diff = h[k] - top;
                 const int64_t term = diff * rev[k];
-                if (!fits32(diff) || !fits32(term)) return false;
+                if (!fits32(diff) || !fits32(-diff) || !fits32(term)) return false;
                 sum += term;
             }
         }
@@ -240,10 +255,8 @@ bool predictor_pass(const int32_t* in, int32_t* out, std::size_t n, const Predic
 bool decode_channel(BitReader& br, const Cookie& c, const Predictor& p, unsigned chan_bits,
                     std::vector<int32_t>& scratch, std::vector<int32_t>& out, std::size_t n,
                     DecodeStatus& status) {
-    if (!read_residual(br, c, scratch.data(), n, p.pb_factor, chan_bits)) {
-        status = DecodeStatus::corrupt;
-        return false;
-    }
+    status = read_residual(br, c, scratch.data(), n, p.pb_factor, chan_bits);
+    if (status != DecodeStatus::ok) return false;
     bool ok = true;
     if (p.mode != 0) {
         Predictor delta;
@@ -281,7 +294,8 @@ DecodeStatus decode_element(BitReader& br, const Cookie& c, unsigned tag, uint32
         return DecodeStatus::ok;
     }
 
-    if (p.shift_bytes * 8u >= c.bit_depth) return DecodeStatus::unsupported;
+    // Apple drops raw low bytes at 16 and 20 bit, ffmpeg uses them
+    if (p.shift_bytes != 0u && c.bit_depth < 24u) return DecodeStatus::unsupported;
     const unsigned shift = p.shift_bytes * 8u;
     const unsigned chan_bits = channel_bits(c, p);
     if (chan_bits > 32u) return DecodeStatus::unsupported;
@@ -408,13 +422,13 @@ DecodeStatus decode_packet(const Cookie& cookie, const uint8_t* data, std::size_
 uint64_t residual_bits(const Cookie& cookie, const int32_t* res, std::size_t n, unsigned pb_factor,
                        unsigned chan_bits, uint64_t limit) {
     uint64_t total = 0;
-    walk_residual(cookie, res, n, pb_factor,
-                  [&](uint32_t v, RiceStep s) {
-                      total += code_length(v, s, chan_bits);
-                      return total < limit;
-                  },
-                  [&](uint32_t run, RiceStep s) { total += code_length(run, s, kZeroRunBits); });
-    return total;
+    const bool ok = walk_residual(cookie, res, n, pb_factor,
+                                  [&](uint32_t v, RiceStep s) {
+                                      total += code_length(v, s, chan_bits);
+                                      return total < limit;
+                                  },
+                                  [&](uint32_t run, RiceStep s) { total += code_length(run, s, kZeroRunBits); });
+    return ok ? total : kRefused;
 }
 
 ResidualCost::ResidualCost(const Cookie& cookie, unsigned pb_factor, unsigned chan_bits)
@@ -422,6 +436,7 @@ ResidualCost::ResidualCost(const Cookie& cookie, unsigned pb_factor, unsigned ch
 
 void ResidualCost::close_run() {
     const RiceState st{mean_, pb_, kb_};
+    refused_ = refused_ || !st.run_agrees();
     total_ += code_length(run_, st.run_code(), kZeroRunBits);
     zmode_ = run_ < kZeroRunMax ? 1u : 0u;
     run_ = 0;
@@ -446,6 +461,8 @@ void ResidualCost::add(const int32_t* res, std::size_t n) {
         }
         RiceState st{mean_, pb_, kb_};
         uint32_t zmode = zmode_;
+        // only the first value after a run has zmode set
+        refused_ = refused_ || !RiceState::update_agrees(fold(res[i], zmode), zmode);
         while (i < n) {
             const uint32_t v = fold(res[i++], zmode);
             total += code_length(v, st.value_code(), raw_bits_);
@@ -465,17 +482,17 @@ void ResidualCost::add(const int32_t* res, std::size_t n) {
 uint64_t ResidualCost::finish() {
     // the run code is only present when samples follow, which the last add() cannot know
     if (in_run_ && run_ > 0) close_run();
-    return total_;
+    return partial();
 }
 
-void write_residual(BitWriter& bw, const Cookie& cookie, const int32_t* res, std::size_t n,
+bool write_residual(BitWriter& bw, const Cookie& cookie, const int32_t* res, std::size_t n,
                     unsigned pb_factor, unsigned chan_bits) {
-    walk_residual(cookie, res, n, pb_factor,
-                  [&](uint32_t v, RiceStep s) {
-                      write_code(bw, v, s, chan_bits);
-                      return true;
-                  },
-                  [&](uint32_t run, RiceStep s) { write_code(bw, run, s, kZeroRunBits); });
+    return walk_residual(cookie, res, n, pb_factor,
+                         [&](uint32_t v, RiceStep s) {
+                             write_code(bw, v, s, chan_bits);
+                             return true;
+                         },
+                         [&](uint32_t run, RiceStep s) { write_code(bw, run, s, kZeroRunBits); });
 }
 
 bool predict_strict(const int32_t* x, int32_t* res, std::size_t n, const Predictor& p, unsigned chan_bits) {
@@ -559,7 +576,7 @@ bool encode_packet(const Cookie& cookie, const Packet& pk, const std::vector<Ele
             }
         }
         for (unsigned q = 0; q < nch; ++q) {
-            write_residual(bw, cookie, res[q].data(), n, p.ch[q].pb_factor, chan_bits);
+            if (!write_residual(bw, cookie, res[q].data(), n, p.ch[q].pb_factor, chan_bits)) return false;
         }
     }
     bw.write(kTagEnd, 3);

@@ -146,6 +146,7 @@ struct TrackInfo {
 
     bool co64 = false;
     uint64_t stco_entries_rel = 0; // offset inside moov buffer
+    uint64_t stco_type_pos = 0;    // file offset of the fourcc
     std::vector<uint64_t> chunk_offsets;
 
     std::vector<StscEntry> stsc;
@@ -209,7 +210,8 @@ void collect_moov_padding(const uint8_t* moov_data, uint64_t moov_start,
     if (!parse_boxes_mem(moov_data, moov_start, child_start, parent.end(), children)) return;
 
     for (const auto& c : children) {
-        if (is_padding_box(c)) {
+        if (is_padding_box(c) && container::all_zero(moov_data + (c.payload_start() - moov_start),
+                                                     static_cast<std::size_t>(c.payload_size()))) {
             plan.removed.emplace_back(c.start - moov_start, c.total_size);
             for (const auto& anc : ancestors) {
                 const uint64_t rel = anc.start - moov_start;
@@ -238,64 +240,44 @@ void collect_moov_padding(const uint8_t* moov_data, uint64_t moov_start,
     }
 }
 
-bool meta_has_iloc_mem(const uint8_t* base, uint64_t base_off, const Box& meta) {
-    std::vector<Box> ch;
-    if (meta.payload_size() >= 12u) {
-        const bool ok4 = parse_boxes_mem(base, base_off, meta.payload_start() + 4u, meta.end(), ch);
-        for (const auto& c : ch) {
-            if (c.is("iloc")) return true;
-        }
-        if (ok4) return false;
-    }
-    (void)parse_boxes_mem(base, base_off, meta.payload_start(), meta.end(), ch);
-    for (const auto& c : ch) {
-        if (c.is("iloc")) return true;
-    }
-    return false;
-}
-
-bool container_has_iloc_mem(const uint8_t* base, uint64_t base_off, const Box& parent, int depth) {
-    if (depth > kMaxBoxDepth) return false;
-    std::vector<Box> children;
-    // inspect all parsed boxes even if a trailing quicktime zero terminator stops parse_boxes_mem
-    (void)parse_boxes_mem(base, base_off, parent.payload_start(), parent.end(), children);
-    for (const auto& c : children) {
-        if (c.is("iloc")) return true;
-        if (c.is("meta")) {
-            if (meta_has_iloc_mem(base, base_off, c)) return true;
-        } else if (c.is("trak") || c.is("udta")) {
-            if (container_has_iloc_mem(base, base_off, c, depth + 1)) return true;
-        }
-    }
-    return false;
-}
-
-bool top_box_has_iloc_stream(std::ifstream& in, const Box& b, int depth) {
-    if (depth > kMaxBoxDepth) return false;
-    if (b.is("iloc")) return true;
-    std::vector<Box> ch;
-    std::string err;
-    if (b.is("meta")) {
-        if (b.payload_size() >= 12u) {
-            const bool ok4 = parse_boxes_stream(in, b.payload_start() + 4u, b.end(), ch, err);
-            for (const auto& c : ch) {
-                if (c.is("iloc")) return true;
+// Finds structures holding file positions that a rewrite would not update, wherever they are nested.
+// `data` starts at `origin` in the file and belongs to a region ending at `end`.
+const char* unknown_offsets(const uint8_t* data, std::size_t size, uint64_t origin, uint64_t end,
+                            const std::vector<uint64_t>& known_tables) {
+    for (std::size_t i = 4; i + 4u <= size; ++i) {
+        const uint8_t* t = data + i;
+        if (*t != 's' && *t != 'c' && *t != 'i' && *t != 'g' && *t != 't') continue;
+        const auto is = [t](const char* tag) { return std::memcmp(t, tag, 4) == 0; };
+        const uint64_t left = end - (origin + i); // from the type on
+        const bool co64 = is("co64");
+        if (co64 || is("stco")) {
+            if (i + 12u > size) continue;
+            const uint64_t count = read_be32(t + 8);
+            if (count == 0u || count > (left - 12u) / (co64 ? 8u : 4u)) continue;
+            if (std::find(known_tables.begin(), known_tables.end(), origin + i) == known_tables.end()) {
+                return "unknown chunk offset table";
             }
-            if (ok4) return false;
-        }
-        (void)parse_boxes_stream(in, b.payload_start(), b.end(), ch, err);
-        for (const auto& c : ch) {
-            if (c.is("iloc")) return true;
-        }
-        return false;
-    }
-    if (b.is("udta")) {
-        (void)parse_boxes_stream(in, b.payload_start(), b.end(), ch, err);
-        for (const auto& c : ch) {
-            if (top_box_has_iloc_stream(in, c, depth + 1)) return true;
+        } else if (is("iloc") || is("saio") || is("gps ") || is("cmov") || is("tfra")) {
+            const uint32_t len = read_be32(t - 4);
+            if (len > 1u && (len < 8u || len - 4u > left)) continue;
+            return is("iloc") ? "iloc item offsets" : "unknown file offsets";
         }
     }
-    return false;
+    return nullptr;
+}
+
+const char* unknown_offsets_stream(std::ifstream& in, const Box& b, bool& read_ok) {
+    constexpr std::size_t kOverlap = 16;
+    std::vector<uint8_t> buf;
+    uint64_t pos = b.start;
+    while (true) {
+        buf.resize(static_cast<std::size_t>(std::min<uint64_t>(b.end() - pos, container::kIoBuffer)));
+        read_ok = container::read_at(in, pos, buf.data(), buf.size());
+        if (!read_ok) return nullptr;
+        if (const char* why = unknown_offsets(buf.data(), buf.size(), pos, b.end(), {})) return why;
+        if (pos + buf.size() >= b.end()) return nullptr;
+        pos += buf.size() - kOverlap;
+    }
 }
 
 bool parse_track(const uint8_t* moov_data, uint64_t moov_start, const Box& trak,
@@ -416,6 +398,7 @@ bool parse_track(const uint8_t* moov_data, uint64_t moov_start, const Box& trak,
                             return false;
                         }
                         tr.co64 = is64;
+                        tr.stco_type_pos = sc.start + 4u;
                         tr.stco_entries_rel = (sc.payload_start() + 8u) - moov_start;
                         tr.chunk_offsets.resize(cnt);
                         for (uint32_t i = 0; i < cnt; ++i) {
@@ -524,6 +507,7 @@ struct IsoFile {
     std::ifstream in;
     uint64_t size = 0;
     std::vector<Box> top;
+    std::vector<uint8_t> top_padding; // 1 for padding boxes that hold only zeros
     std::size_t moov_idx = 0;
     std::vector<uint8_t> moov;
     std::vector<Box> mdats;
@@ -573,6 +557,7 @@ Outcome load(const std::filesystem::path& path, const SampleCodec& codec, IsoFil
 
     std::size_t moovs = 0;
     f.top_to_mdat.assign(f.top.size(), -1);
+    f.top_padding.assign(f.top.size(), 0);
     for (std::size_t i = 0; i < f.top.size(); ++i) {
         const Box& b = f.top[i];
         if (b.is("moof") || b.is("mfra") || b.is("sidx")) return refuse(err, "fragmented file");
@@ -582,8 +567,8 @@ Outcome load(const std::filesystem::path& path, const SampleCodec& codec, IsoFil
         } else if (b.is("mdat")) {
             f.top_to_mdat[i] = static_cast<int>(f.mdats.size());
             f.mdats.push_back(b);
-        } else if ((b.is("meta") || b.is("udta") || b.is("iloc")) && top_box_has_iloc_stream(f.in, b, 0)) {
-            return refuse(err, "iloc item offsets");
+        } else if (is_padding_box(b)) {
+            f.top_padding[i] = container::zero_range(f.in, b.payload_start(), b.payload_size()) ? 1 : 0;
         }
     }
     if (moovs != 1u) return refuse(err, moovs == 0u ? "missing moov box" : "multiple moov boxes");
@@ -594,7 +579,6 @@ Outcome load(const std::filesystem::path& path, const SampleCodec& codec, IsoFil
         err = "cannot read moov box";
         return Outcome::failed;
     }
-    if (container_has_iloc_mem(f.moov.data(), moov.start, moov, 0)) return refuse(err, "iloc item offsets");
 
     std::vector<Box> children;
     if (!parse_boxes_mem(f.moov.data(), moov.start, moov.payload_start(), moov.end(), children)) {
@@ -614,6 +598,22 @@ Outcome load(const std::filesystem::path& path, const SampleCodec& codec, IsoFil
         }
         if (tr.packable && tr.const_sample_size > 0u) tr.sample_sizes.assign(tr.sample_count, tr.const_sample_size);
         f.tracks.push_back(std::move(tr));
+    }
+    std::vector<uint64_t> tables;
+    for (const auto& tr : f.tracks) {
+        if (tr.stco_type_pos != 0u) tables.push_back(tr.stco_type_pos);
+    }
+    if (const char* why = unknown_offsets(f.moov.data(), f.moov.size(), moov.start, moov.end(), tables)) {
+        return refuse(err, why);
+    }
+    for (std::size_t i = 0; i < f.top.size(); ++i) {
+        if (i == f.moov_idx || f.top_to_mdat[i] >= 0 || f.top_padding[i]) continue;
+        bool read_ok = true;
+        if (const char* why = unknown_offsets_stream(f.in, f.top[i], read_ok)) return refuse(err, why);
+        if (!read_ok) {
+            err = "cannot read box";
+            return Outcome::failed;
+        }
     }
     if (!build_track_chunks(f.tracks, f.mdats, f.size, f.chunks, err)) return Outcome::refused;
     f.mdat_chunks.resize(f.mdats.size());
@@ -757,7 +757,7 @@ Report pack(const std::filesystem::path& input, const std::filesystem::path& out
     std::vector<uint8_t> drop(f.top.size(), 0);
     if (opt.strip_padding) {
         plan = plan_moov_strip(f);
-        for (std::size_t i = 0; i < f.top.size(); ++i) drop[i] = is_padding_box(f.top[i]) ? 1 : 0;
+        drop = f.top_padding;
         // never expose an unrecognised box as the first one
         const std::size_t lead = static_cast<std::size_t>(std::find(drop.begin(), drop.end(), 0) - drop.begin());
         if (drop[0] && (lead == f.top.size() || !(f.top[lead].is("ftyp") || f.top[lead].is("moov") || f.top[lead].is("mdat")))) {
@@ -865,7 +865,7 @@ bool equal(const std::filesystem::path& a, const std::filesystem::path& b, const
     const auto visible = [](const IsoFile& f) {
         std::vector<std::size_t> out;
         for (std::size_t i = 0; i < f.top.size(); ++i) {
-            if (!is_padding_box(f.top[i])) out.push_back(i);
+            if (!f.top_padding[i]) out.push_back(i);
         }
         return out;
     };

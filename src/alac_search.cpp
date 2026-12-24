@@ -297,6 +297,7 @@ public:
 
     Candidate run(const Predictor* seed) {
         Predictor plain;
+        while (!pb_usable(best_.pred.pb_factor)) --best_.pred.pb_factor;
         attempt(plain);
         sweep_pb();
         if (seed && seed->mode == 0u && seed->order <= kMaxOrder) attempt_with_pb(*seed);
@@ -576,12 +577,13 @@ uint64_t search_element(const Cookie& cookie, const Element& e, std::size_t n, c
     const unsigned nch = orig.channels();
     const uint64_t head = 3u + 16u + 4u + (n != cookie.frame_length ? 32u : 0u);
 
-    // an uncompressed element is always possible
+    // an uncompressed element is always possible, except that ffmpeg refuses 32-bit pairs
+    const bool raw = nch == 1u || cookie.bit_depth < 32u || orig.escape;
     best = ElementParams{};
     best.tag = orig.tag;
     best.instance = orig.instance;
     best.escape = true;
-    uint64_t best_bits = head + static_cast<uint64_t>(n) * nch * cookie.bit_depth;
+    uint64_t best_bits = raw ? head + static_cast<uint64_t>(n) * nch * cookie.bit_depth : kNoLimit;
 
     const unsigned default_shift = cookie.bit_depth == 32u ? 2u : (cookie.bit_depth == 24u ? 1u : 0u);
     unsigned shift = default_shift;

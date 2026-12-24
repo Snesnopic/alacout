@@ -47,6 +47,7 @@ struct CafFile {
     std::ifstream in;
     uint64_t size = 0;
     std::vector<Chunk> chunks;
+    std::vector<uint8_t> padding; // 1 for free chunks that hold only zeros
     std::size_t data = 0;
     std::size_t pakt = 0;
     bool packable = false;
@@ -121,6 +122,7 @@ Outcome load(const std::filesystem::path& path, const SampleCodec& codec, CafFil
         if (c.is("pakt")) { ++pakts; f.pakt = idx; }
         if (c.is("desc")) { ++descs; desc = idx; }
         if (c.is("kuki")) { ++kukis; kuki = idx; }
+        f.padding.push_back(c.is("free") && container::zero_range(f.in, c.payload(), c.size) ? 1 : 0);
         f.chunks.push_back(c);
         pos = c.payload() + c.size;
     }
@@ -211,10 +213,10 @@ Report pack(const std::filesystem::path& input, const std::filesystem::path& out
 
     uint64_t total = kFileHeader;
     uint64_t padding = 0;
-    const auto dropped = [&](const Chunk& c) { return opt.strip_padding && c.is("free"); };
+    const auto dropped = [&](std::size_t i) { return opt.strip_padding && f.padding[i] != 0; };
     for (std::size_t i = 0; i < f.chunks.size(); ++i) {
         const Chunk& c = f.chunks[i];
-        if (dropped(c)) {
+        if (dropped(i)) {
             padding += kChunkHeader + c.size;
             continue;
         }
@@ -230,7 +232,7 @@ Report pack(const std::filesystem::path& input, const std::filesystem::path& out
     bool ok = container::copy_range(f.in, tf, 0, kFileHeader, buf);
     for (std::size_t i = 0; ok && i < f.chunks.size(); ++i) {
         const Chunk& c = f.chunks[i];
-        if (dropped(c)) continue;
+        if (dropped(i)) continue;
         if (!f.packable || (i != f.data && i != f.pakt)) {
             ok = container::copy_range(f.in, tf, c.start, kChunkHeader + c.size, buf);
         } else if (i == f.pakt) {
@@ -276,8 +278,8 @@ bool equal(const std::filesystem::path& a, const std::filesystem::path& b, const
     std::size_t i = 0;
     std::size_t j = 0;
     while (true) {
-        while (i < fa.chunks.size() && fa.chunks[i].is("free")) ++i;
-        while (j < fb.chunks.size() && fb.chunks[j].is("free")) ++j;
+        while (i < fa.chunks.size() && fa.padding[i]) ++i;
+        while (j < fb.chunks.size() && fb.padding[j]) ++j;
         if (i == fa.chunks.size() || j == fb.chunks.size()) break;
         const Chunk& x = fa.chunks[i];
         const Chunk& y = fb.chunks[j];

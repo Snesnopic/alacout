@@ -15,6 +15,7 @@ constexpr unsigned kMaxOrder = 30;
 constexpr unsigned kDeltaOrder = 31; // plain first-order delta, no coefficients
 constexpr uint32_t kMaxFrameLength = 1u << 16u;
 constexpr uint64_t kNoLimit = std::numeric_limits<uint64_t>::max();
+constexpr uint64_t kRefused = uint64_t{1} << 62u; // cost of a residual that decoders read differently
 
 struct Cookie {
     uint32_t frame_length = 0;
@@ -64,12 +65,12 @@ enum class DecodeStatus : uint8_t {
     ok,
     unsupported, // legal or not, something this library leaves alone
     corrupt,
-    ambiguous // decoders may disagree (int32 or int16 overflow in the predictor)
+    ambiguous // decoders may disagree: predictor overflow, or a residual only some of them follow
 };
 
 DecodeStatus decode_packet(const Cookie& cookie, const uint8_t* data, std::size_t size, Packet& out);
 
-// Bits taken by the residual, or any value >= limit as soon as limit is reached.
+// Bits taken by the residual, any value >= limit as soon as limit is reached, or kRefused.
 uint64_t residual_bits(const Cookie& cookie, const int32_t* res, std::size_t n, unsigned pb_factor,
                        unsigned chan_bits, uint64_t limit = kNoLimit);
 
@@ -80,7 +81,7 @@ public:
 
     void add(const int32_t* res, std::size_t n);
     // bits so far, without the zero run still open
-    [[nodiscard]] uint64_t partial() const { return total_; }
+    [[nodiscard]] uint64_t partial() const { return refused_ ? kRefused : total_; }
     uint64_t finish();
 
 private:
@@ -94,9 +95,11 @@ private:
     uint32_t zmode_ = 0;
     uint32_t run_ = 0;
     bool in_run_ = false;
+    bool refused_ = false;
 };
 
-void write_residual(BitWriter& bw, const Cookie& cookie, const int32_t* res, std::size_t n,
+// False for a residual that decoders read differently.
+bool write_residual(BitWriter& bw, const Cookie& cookie, const int32_t* res, std::size_t n,
                     unsigned pb_factor, unsigned chan_bits);
 
 // False when a sum leaves int32 or a coefficient leaves int16: such streams are never written.

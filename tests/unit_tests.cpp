@@ -10,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -150,6 +151,12 @@ struct Mp4Opts {
     bool iloc_top = false;
     bool iloc_moov = false;
     bool iloc_udta = false;
+    bool iloc_meco = false;
+    bool gps = false;
+    bool stray_stco = false;
+    bool late_offsets = false; // far inside an unknown top-level box
+    Data moov_free = Data(64, 0);
+    Data top_free;
     bool other_track = false;
     bool uniform = false;
 };
@@ -235,7 +242,10 @@ Data make_mp4(const Data& cookie, const std::vector<Data>& packets, const Mp4Opt
             put32(udta, 0); // quicktime terminator
         }
         append(moov, make_box("udta", udta));
-        append(moov, make_box("free", Data(64, 0)));
+        append(moov, make_box("free", o.moov_free));
+        if (o.iloc_meco) append(moov, make_box("meco", make_iloc_meta()));
+        if (o.gps) append(moov, make_box("gps ", Data(16, 1)));
+        if (o.stray_stco) append(moov, make_box("junk", full_box("stco", 0, {0, 0, 0, 1, 0, 0, 0, 40})));
         if (o.iloc_moov) append(moov, make_iloc_meta());
         return make_box("moov", moov);
     };
@@ -259,6 +269,13 @@ Data make_mp4(const Data& cookie, const std::vector<Data>& packets, const Mp4Opt
     if (!o.moov_first) append(file, build_moov(at, text_at));
     if (o.moof) append(file, make_box("moof", Data(8, 0)));
     if (o.iloc_top) append(file, make_iloc_meta());
+    if (!o.top_free.empty()) append(file, make_box("free", o.top_free));
+    if (o.late_offsets) {
+        // straddles the read window
+        Data far((1u << 20u) - 14u, 7);
+        append(far, make_iloc_meta());
+        append(file, make_box("uuid", far));
+    }
     return file;
 }
 
@@ -270,7 +287,7 @@ Data caf_chunk(const char (&tag)[5], const Data& payload, bool open_ended = fals
 }
 
 Data make_caf(const Data& cookie, const std::vector<Data>& packets, bool data_last, bool open_ended = false,
-              const char (&codec)[5] = "alac") {
+              const char (&codec)[5] = "alac", const Data& padding = Data(50, 0)) {
     Data file = {'c', 'a', 'f', 'f', 0, 1, 0, 0};
     Data desc;
     put64(desc, 0x40E5888000000000ULL);
@@ -278,7 +295,7 @@ Data make_caf(const Data& cookie, const std::vector<Data>& packets, bool data_la
     for (uint32_t v : {1u, 0u, kFrame, 2u, 0u}) put32(desc, v);
     append(file, caf_chunk("desc", desc));
     append(file, caf_chunk("kuki", cookie));
-    append(file, caf_chunk("free", Data(50, 0)));
+    append(file, caf_chunk("free", padding));
     Data pakt;
     put64(pakt, packets.size());
     put64(pakt, packets.size() * kFrame);
@@ -494,14 +511,14 @@ void test_silence_and_noise() {
 void test_exact_cost() {
     const Cookie ck = parsed(make_cookie(16, 2));
     Rng rng{17};
-    for (unsigned pb = 0; pb < 8u; ++pb) {
+    for (unsigned pb = 1; pb < 8u; ++pb) {
         std::vector<int32_t> res(kFrame);
         for (std::size_t i = 0; i < res.size(); ++i) {
             const uint32_t span = i % 300u < 100u ? 1u : (i % 300u < 200u ? 40u : 60000u);
             res[i] = static_cast<int32_t>(rng.next() % span) - static_cast<int32_t>(span / 2u);
         }
         BitWriter bw;
-        write_residual(bw, ck, res.data(), res.size(), pb, 17);
+        EXPECT(write_residual(bw, ck, res.data(), res.size(), pb, 17));
         const uint64_t cost = residual_bits(ck, res.data(), res.size(), pb, 17);
         EXPECT(cost == bw.bits());
         ResidualCost inc(ck, pb, 17);
@@ -537,6 +554,148 @@ void test_unsafe_predictors_are_refused() {
     ep.ch[0] = p;
     Data out;
     EXPECT(!encode_packet(parsed(cookie), pk, {ep}, out));
+}
+
+uint32_t get_bits(const Data& d, std::size_t at, unsigned n) {
+    uint32_t v = 0;
+    for (std::size_t i = at; i < at + n; ++i) v = (v << 1u) | ((d[i / 8u] >> (7u - i % 8u)) & 1u);
+    return v;
+}
+
+void set_bits(Data& d, std::size_t at, unsigned n, uint32_t v) {
+    for (std::size_t i = at; i < at + n; ++i) {
+        const auto mask = static_cast<uint8_t>(0x80u >> (i % 8u));
+        const bool on = ((v >> (at + n - 1u - i)) & 1u) != 0;
+        d[i / 8u] = static_cast<uint8_t>(on ? d[i / 8u] | mask : d[i / 8u] & static_cast<uint8_t>(~mask));
+    }
+}
+
+void expect_kept(const Data& cookie, const Data& pkt) {
+    Packet pk;
+    EXPECT(decode_packet(parsed(cookie), pkt.data(), pkt.size(), pk) != DecodeStatus::ok);
+    for (int effort : {1, 3}) {
+        Config cfg = quiet();
+        cfg.effort = effort;
+        const PacketResult r = pack_packet(cookie.data(), cookie.size(), pkt.data(), pkt.size(), cfg);
+        EXPECT(!r.parsed && !r.shrunk && r.data == pkt);
+    }
+}
+
+void expect_refused(const Cookie& ck, const std::vector<int32_t>& res, unsigned pb, unsigned bits) {
+    BitWriter bw;
+    EXPECT(!write_residual(bw, ck, res.data(), res.size(), pb, bits));
+    EXPECT(residual_bits(ck, res.data(), res.size(), pb, bits) == kRefused);
+    for (std::size_t step : {std::size_t{1}, std::size_t{37}, res.size()}) {
+        ResidualCost inc(ck, pb, bits);
+        for (std::size_t at = 0; at < res.size(); at += step) inc.add(res.data() + at, std::min(step, res.size() - at));
+        EXPECT(inc.finish() == kRefused);
+    }
+}
+
+// residuals and headers that ffmpeg and Apple read differently
+void test_split_decoders() {
+    const Data cookie = make_cookie(16, 1);
+    const Cookie ck = parsed(cookie);
+    std::vector<int32_t> res(kFrame, 0);
+    res[300] = 32767;
+    BitWriter fine;
+    EXPECT(write_residual(fine, ck, res.data(), res.size(), 4, 17));
+    res[300] = 32768;
+    expect_refused(ck, res, 4, 17);
+    res[300] = 5;
+    expect_refused(ck, res, 0, 17);
+    res[300] = std::numeric_limits<int32_t>::min();
+    BitWriter wide;
+    EXPECT(!write_residual(wide, ck, res.data(), res.size(), 4, 32));
+    Cookie odd = ck;
+    odd.mb = 0;
+    odd.kb = 7;
+    expect_refused(odd, std::vector<int32_t>(kFrame, 0), 4, 17);
+
+    Packet pk;
+    pk.samples = kFrame;
+    pk.elements.resize(1);
+    pk.elements[0].pcm[0].assign(kFrame, 0);
+    pk.elements[0].pcm[0][300] = 32767;
+    Data pkt;
+    EXPECT(encode_packet(ck, pk, {pk.elements[0].params}, pkt));
+    // turn the raw code of the impulse, 65533 after a run, into 65535
+    std::size_t at = 0;
+    while (at + 25u < pkt.size() * 8u && get_bits(pkt, at, 25) != 0x1FFFFFDu) ++at;
+    EXPECT(at + 25u < pkt.size() * 8u);
+    Data split = pkt;
+    set_bits(split, at, 25, 0x1FFFFFFu);
+    expect_kept(cookie, split);
+    Data frozen = pkt;
+    set_bits(frozen, 47, 3, 0); // pbFactor
+    expect_kept(cookie, frozen);
+
+    for (unsigned depth : {16u, 20u}) {
+        const Data c = make_cookie(depth, 2);
+        expect_kept(c, make_packet(c, {1}, kFrame, 3, false, 1));
+    }
+}
+
+// levels held for a while and full-scale steps, where every kind of split code would show up
+void test_full_scale_steps() {
+    for (unsigned depth : {16u, 20u, 24u, 32u}) {
+        for (unsigned ch : {1u, 2u}) {
+            const Data cookie = make_cookie(depth, ch);
+            const Cookie ck = parsed(cookie);
+            const auto low = static_cast<int32_t>(-(int64_t{1} << (depth - 1u)));
+            Packet pk;
+            pk.samples = kFrame;
+            pk.elements.resize(1);
+            Element& e = pk.elements[0];
+            e.params.tag = ch == 2u ? 1u : 0u;
+            e.params.shift_bytes = depth == 32u ? 2u : (depth == 24u ? 1u : 0u);
+            for (unsigned q = 0; q < ch; ++q) {
+                e.pcm[q].resize(kFrame);
+                for (std::size_t i = 0; i < kFrame; ++i) {
+                    const std::size_t phase = (i / (q == 0 ? 90u : 130u)) % 4u;
+                    e.pcm[q][i] = phase == 1u ? low : (phase == 3u ? -(low + 1) : 0);
+                }
+            }
+            Data coded;
+            EXPECT(encode_packet(ck, pk, {e.params}, coded));
+            for (int effort = 1; effort <= 5; ++effort) {
+                Config cfg = quiet();
+                cfg.effort = effort;
+                const PacketResult r = pack_packet(cookie.data(), cookie.size(), coded.data(), coded.size(), cfg);
+                Packet back;
+                EXPECT(r.parsed && decode_packet(ck, r.data.data(), r.data.size(), back) == DecodeStatus::ok);
+                EXPECT(back.elements.size() == 1u && back.elements[0].pcm == e.pcm);
+            }
+        }
+    }
+}
+
+// ffmpeg refuses uncompressed 32-bit pairs, so they are never created
+void test_no_raw_32_bit_pairs() {
+    const Data cookie = make_cookie(32, 2);
+    const Cookie ck = parsed(cookie);
+    Rng rng{5};
+    Packet pk;
+    pk.samples = kFrame;
+    pk.elements.resize(1);
+    Element& e = pk.elements[0];
+    e.params.tag = 1;
+    e.params.shift_bytes = 1;
+    for (auto& x : e.pcm) {
+        x.resize(kFrame);
+        for (int32_t& v : x) v = static_cast<int32_t>(rng.next());
+    }
+    Data coded;
+    EXPECT(encode_packet(ck, pk, {e.params}, coded));
+    EXPECT(coded.size() > std::size_t{kFrame} * 8u);
+    for (int effort = 1; effort <= 4; ++effort) {
+        Config cfg = quiet();
+        cfg.effort = effort;
+        const PacketResult r = pack_packet(cookie.data(), cookie.size(), coded.data(), coded.size(), cfg);
+        Packet back;
+        EXPECT(decode_packet(ck, r.data.data(), r.data.size(), back) == DecodeStatus::ok);
+        EXPECT(back.elements.size() == 1u && !back.elements[0].params.escape && back.elements[0].pcm == e.pcm);
+    }
 }
 
 void test_corrupt_packets() {
@@ -642,11 +801,52 @@ void test_uniform_sample_size() {
     }
 }
 
+// free space that holds data is kept, and its loss is noticed
+void test_used_padding() {
+    const TempDir dir("alacout_ut_padding");
+    const Data cookie = make_cookie(16, 2);
+    const std::vector<Data> packets = stereo_packets(cookie, 4);
+    const Data text = {'k', 'e', 'e', 'p', ' ', 'm', 'e', 0};
+    Config strip = quiet();
+    strip.strip_padding = true;
+    Stats st;
+
+    std::vector<Mp4Opts> layouts(3);
+    layouts[0].moov_free = text;
+    layouts[1].top_free = text;
+    layouts[2].top_free = Data(100, 0);
+    const fs::path in = dir.path / "in.m4a";
+    const fs::path out = dir.path / "out.m4a";
+    const fs::path plain = dir.path / "plain.m4a";
+    Mp4Opts none;
+    none.moov_free = {};
+    write_file(plain, make_mp4(cookie, packets, none));
+    for (std::size_t i = 0; i < layouts.size(); ++i) {
+        write_file(in, make_mp4(cookie, packets, layouts[i]));
+        EXPECT(pack_file(in, out, strip, &st));
+        const Data got = read_file(out);
+        EXPECT((find_text(got, "keep me") < got.size()) == (i < 2u));
+        EXPECT(st.padding_saved_bytes == (i == 0 ? 0u : (i == 1u ? 72u : 180u)));
+        EXPECT(verify_equal(in, out, quiet()));
+        EXPECT(verify_equal(in, plain, quiet()) == (i == 2u));
+        EXPECT(verify_equal(plain, in, quiet()) == (i == 2u));
+    }
+
+    const fs::path caf = dir.path / "in.caf";
+    const fs::path caf_out = dir.path / "out.caf";
+    write_file(caf, make_caf(cookie, packets, true, false, "alac", text));
+    EXPECT(pack_file(caf, caf_out, strip, &st));
+    EXPECT(st.padding_saved_bytes == 0);
+    EXPECT(verify_equal(caf, caf_out, quiet()));
+    write_file(caf_out, make_caf(cookie, packets, true));
+    EXPECT(!verify_equal(caf, caf_out, quiet()));
+}
+
 void test_isobmff_refusals() {
     const TempDir dir("alacout_ut_refuse");
     const Data cookie = make_cookie(16, 2);
     const std::vector<Data> packets = stereo_packets(cookie, 4);
-    std::vector<Mp4Opts> bad(7);
+    std::vector<Mp4Opts> bad(11);
     bad[0].moof = true;
     bad[1].iloc_top = true;
     bad[2].iloc_moov = true;
@@ -654,6 +854,10 @@ void test_isobmff_refusals() {
     bad[4].hint = true;
     bad[5].encrypted = true;
     bad[6].external_dref = true;
+    bad[7].iloc_meco = true;
+    bad[8].gps = true;
+    bad[9].stray_stco = true;
+    bad[10].late_offsets = true;
     for (const Mp4Opts& o : bad) {
         const fs::path in = dir.path / "in.m4a";
         const fs::path out = dir.path / "out.m4a";
@@ -886,9 +1090,13 @@ int main() {
     test_silence_and_noise();
     test_exact_cost();
     test_unsafe_predictors_are_refused();
+    test_split_decoders();
+    test_full_scale_steps();
+    test_no_raw_32_bit_pairs();
     test_corrupt_packets();
     test_isobmff_layouts();
     test_uniform_sample_size();
+    test_used_padding();
     test_isobmff_refusals();
     test_caf();
     test_corrupt_files();

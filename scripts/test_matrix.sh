@@ -32,6 +32,15 @@ enc s24.caf -sample_fmt s32p
 enc s16_96k.m4a -ar 96000 -sample_fmt s16p
 enc s16_fast.m4a -sample_fmt s16p -movflags +faststart
 enc s16_short.m4a -sample_fmt s16p -t 0.01
+# levels held between full-scale steps: long zero runs followed by the largest residuals
+ffmpeg -v error -f lavfi -i "aevalsrc='-lt(mod(n,3000),1500)+gte(mod(n,3000),2300)|-eq(mod(n,900),500)-between(mod(n,7000),4000,5200)+eq(mod(n,1100),700)':s=44100:d=2" \
+    -c:a pcm_s32le "$W/step.wav" || exit 1
+for c in 1 2; do
+    ffmpeg -v error -y -i "$W/step.wav" -ac $c -c:a pcm_s32le "$W/step$c.wav" || BROKEN=1
+    for f in s16p s32p; do
+        ffmpeg -v error -y -i "$W/step$c.wav" -c:a alac -sample_fmt $f "$W/f/step${c}_$f.m4a" || BROKEN=1
+    done
+done
 enc silence.m4a -af volume=0 -sample_fmt s16p
 pan() { # every channel gets its own mix of the two sources
     case "$1" in 3.0) n=3;; 4.0) n=4;; 5.0) n=5;; 5.1) n=6;; "6.1(back)") n=7;; *) n=8;; esac
@@ -49,6 +58,9 @@ if command -v afconvert >/dev/null 2>&1; then
         for s in st mono; do
             afconvert -f m4af -d alac/$d "$W/$s.wav" "$W/f/ap_${s}_$d.m4a" || BROKEN=1
             afconvert -f caff -d alac/$d "$W/$s.wav" "$W/f/ap_${s}_$d.caf" || BROKEN=1
+        done
+        for s in 1 2; do
+            afconvert -f caff -d alac/$d "$W/step$s.wav" "$W/f/ap_step${s}_$d.caf" || BROKEN=1
         done
     done
 fi

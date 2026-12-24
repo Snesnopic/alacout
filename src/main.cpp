@@ -23,7 +23,7 @@ void print_help() {
         "  -e, --effort <1-5>         search effort (default 3)\n"
         "      --max-order <1-30>     longest predictor written (default 30; Apple's encoder uses 4 and 8)\n"
         "  -t, --threads <N>          worker threads (0 = auto)\n"
-        "      --strip-padding        also drop free/skip/wide boxes and CAF free chunks\n"
+        "      --strip-padding        also drop free/skip/wide boxes and CAF free chunks that hold no data\n"
         "      --verify <A> <B>       check that two files hold the same audio and metadata\n"
         "  -v, --verbose              print statistics\n"
         "  -h, --help                 show this help and exit\n"

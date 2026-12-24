@@ -38,6 +38,22 @@ inline bool copy_range(std::ifstream& in, detail::TempFile& out, uint64_t start,
     return true;
 }
 
+inline bool all_zero(const uint8_t* p, std::size_t len) {
+    return std::all_of(p, p + len, [](uint8_t v) { return v == 0; });
+}
+
+// padding may only be dropped or ignored when nothing is stored in it
+inline bool zero_range(std::ifstream& in, uint64_t start, uint64_t len) {
+    Bytes buf(static_cast<std::size_t>(std::min<uint64_t>(len, kIoBuffer)));
+    while (len > 0) {
+        const std::size_t n = static_cast<std::size_t>(std::min<uint64_t>(len, buf.size()));
+        if (!read_at(in, start, buf.data(), n) || !all_zero(buf.data(), n)) return false;
+        start += n;
+        len -= n;
+    }
+    return true;
+}
+
 inline bool same_range(std::ifstream& a, uint64_t at_a, std::ifstream& b, uint64_t at_b, uint64_t len,
                        std::vector<char>& ba, std::vector<char>& bb) {
     ba.resize(kIoBuffer);

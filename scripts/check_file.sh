@@ -25,7 +25,7 @@ EDIT=(); [ "$EXT" = caf ] || EDIT=(-ignore_editlist 1)
 probe() {
     ffprobe -v error ${EDIT[@]+"${EDIT[@]}"} -show_data_hash sha256 -show_entries \
         "packet=stream_index,pts,dts,duration,flags:stream=codec_name,extradata_hash,duration_ts,nb_frames,channels,channel_layout,sample_rate:stream_tags:format_tags" \
-        -of compact "$1" 2>&1
+        -of compact "$1" 2>&1 | sed 's/ @ 0x[0-9a-f]*//g'
 }
 [ "$(probe "$SRC")" = "$(probe "$W/new.$EXT")" ] || fail "packets, cookie or tags changed"
 

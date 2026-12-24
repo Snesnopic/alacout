@@ -24,7 +24,7 @@ struct Config {
 
     int effort = 3;                 // 1 (fast) to 5 (slow)
     unsigned max_order = 30;        // longest predictor written, 1 to 30
-    bool strip_padding = false;     // also drop free/skip/wide boxes and CAF free chunks
+    bool strip_padding = false;     // also drop free/skip/wide boxes and CAF free chunks that hold no data
     bool verbose = false;
 };
 

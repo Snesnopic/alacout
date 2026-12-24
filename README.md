@@ -64,6 +64,7 @@ Measured on 14 clips of 20 s (16 and 24 bit, 44.1 to 176.4 kHz, encoded by Apple
 - **Other parameters Apple's encoder does not write.** Finer stereo weights, and 24-bit packets without raw low bytes. Both are decoded correctly by the same three decoders, and untested on hardware players.
 - **Cookie.** It is kept byte for byte, so its `avgBitRate` and `maxFrameBytes` fields still describe the original file and end up slightly too high. Both are informative, and a `maxFrameBytes` larger than needed is safe.
 - **Overflow.** Parameters that make the predictor leave 32-bit arithmetic are never written, because decoders are free to disagree there.
+- **Codes that decoders read differently.** ffmpeg and Apple's decoders do not agree on a few rare cases: a residual of +32768 right after a run of zeros, zero runs when the cookie's `kb` is very small, a residual of −2³¹, raw low bytes at 16 or 20 bit, `pbFactor` 0, uncompressed 32-bit stereo. None of these is ever written, and packets that already contain the first five are left alone.
 
 ## What was tested
 
@@ -74,9 +75,10 @@ Measured on 14 clips of 20 s (16 and 24 bit, 44.1 to 176.4 kHz, encoded by Apple
 
 ## Left untouched
 
-- Packets that are damaged, use an unknown layout, or overflow the predictor.
-- Fragmented MP4 (`moof`), encrypted tracks, external data references, `iloc` items and RTP `hint` tracks: the whole file is refused.
-- `free`/`skip`/`wide` boxes and CAF `free` chunks, unless `--strip-padding` is given.
+- Packets that are damaged, use an unknown layout, overflow the predictor, or are read differently by ffmpeg and Apple.
+- Fragmented MP4 (`moof`), encrypted tracks, external data references and RTP `hint` tracks: the whole file is refused.
+- MP4 files with file positions `alacout` would not update, wherever they are nested: `iloc`, `saio`, `tfra`, `gps `, `cmov`, or a chunk offset table outside a track. The whole file is refused.
+- `free`/`skip`/`wide` boxes and CAF `free` chunks. `--strip-padding` drops the ones that are empty or hold only zeros; any other content stays, and `--verify` reports it if it is missing.
 - Matroska is not supported. `pack_packet` handles single packets for callers with their own container code.
 
 ## Library usage
