@@ -558,7 +558,7 @@ void test_unsafe_predictors_are_refused() {
 
 uint32_t get_bits(const Data& d, std::size_t at, unsigned n) {
     uint32_t v = 0;
-    for (std::size_t i = at; i < at + n; ++i) v = (v << 1u) | ((d[i / 8u] >> (7u - i % 8u)) & 1u);
+    for (std::size_t i = at; i < at + n; ++i) v = (v << 1u) | ((uint32_t{d[i / 8u]} >> (7u - i % 8u)) & 1u);
     return v;
 }
 
