@@ -564,9 +564,10 @@ uint32_t get_bits(const Data& d, std::size_t at, unsigned n) {
 
 void set_bits(Data& d, std::size_t at, unsigned n, uint32_t v) {
     for (std::size_t i = at; i < at + n; ++i) {
-        const auto mask = static_cast<uint8_t>(0x80u >> (i % 8u));
+        const uint32_t mask = 0x80u >> (i % 8u);
+        const uint32_t old = d[i / 8u];
         const bool on = ((v >> (at + n - 1u - i)) & 1u) != 0;
-        d[i / 8u] = static_cast<uint8_t>(on ? d[i / 8u] | mask : d[i / 8u] & static_cast<uint8_t>(~mask));
+        d[i / 8u] = static_cast<uint8_t>(on ? (old | mask) : (old & ~mask));
     }
 }
 
