@@ -8,7 +8,7 @@
 #include <vector>
 
 #ifndef ALACOUT_VERSION
-#define ALACOUT_VERSION "0.1.0"
+#define ALACOUT_VERSION "1.0.0"
 #endif
 
 namespace {
