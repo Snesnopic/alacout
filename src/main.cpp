@@ -55,6 +55,10 @@ bool parse_number(const std::filesystem::path& p, long lo, long hi, long& out) {
 }
 
 int run_cli(const std::vector<std::filesystem::path>& args) {
+    if (args.empty()) {
+        print_help();
+        return EXIT_SUCCESS;
+    }
     alacout::Config cfg;
     bool verify_mode = false;
     bool options_done = false;
